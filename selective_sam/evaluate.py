@@ -12,9 +12,8 @@ import yaml
 
 from .corruption import corrupt_depth
 from .dataset_baseline import GateDatasetBaselineSAM
-from .gate_baseline import GateBaselineSAM
 from .infer_baseline import SelectivePredictorBaseline
-from .label_generation import sha256, source_sha256
+from .label_generation import sha256
 from .samples import adapter_depth, load_sample
 from .train_gate_baseline import predict_sam
 
@@ -32,6 +31,7 @@ def aggregate(rows: list[dict], name: str, image_count: int):
     harms = [row["baseline_iou"] - row["fusion_iou"] for row in rows if row["adapter_used"] and row["fusion_iou"] < row["baseline_iou"]]
     output["harmful_use_fraction"] = len(harms) / len(rows)
     output["mean_harm_when_used"] = float(np.mean(harms)) if harms else 0.0
+    output["errors_over_0_10"] = sum(row["oracle_iou"] - row["selective_iou"] > .10 for row in rows)
     return output
 
 
@@ -79,22 +79,17 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--config", default="configs/final.yaml")
     parser.add_argument("--gate-config", default="configs/gate_baseline.yaml")
+    parser.add_argument("--gate-dir", help="Evaluate a trained gate bundle")
+    parser.add_argument("--split", choices=("val", "test"), default="test")
+    parser.add_argument("--output-dir", type=Path)
     args = parser.parse_args()
     config = yaml.safe_load(Path(args.config).read_text())
-    gate_config = yaml.safe_load(Path(args.gate_config).read_text())
-    policy = json.loads(Path("checkpoints/selection_policy.json").read_text())
+    predictor = SelectivePredictorBaseline(args.config, args.gate_config, gate_dir=args.gate_dir)
+    predictor._load_gate()
+    gate_config, policy = predictor.gate_config, predictor.policy
     adapter_hash = sha256(Path("checkpoints/adapter_best.pt"))
-    saved = torch.load("checkpoints/gate_best.pt", map_location="cpu", weights_only=False)
-    if (policy["adapter_sha256"] != adapter_hash or saved["adapter_sha256"] != adapter_hash
-            or saved.get("architecture") != "GateBaselineSAM_v1"
-            or saved["gate_baseline_source_sha256"] != source_sha256(Path("selective_sam/gate_baseline.py"))
-            or saved["gate_config"] != gate_config):
-        raise ValueError("Adapter, selector, source or config mismatch")
-    dataset = GateDatasetBaselineSAM("test", config, adapter_hash, gate_config)
-    gate = GateBaselineSAM().to(config["sam"]["device"])
-    gate.load_state_dict(saved["gate"])
-    probabilities = predict_sam(gate, dataset, config["sam"]["device"], gate_config["batch_size"])
-    predictor = SelectivePredictorBaseline(args.config, args.gate_config)
+    dataset = GateDatasetBaselineSAM(args.split, config, adapter_hash, gate_config)
+    probabilities = predict_sam(predictor.gate, dataset, config["sam"]["device"], gate_config["batch_size"])
     records = []
     for i, (row_index, target_index) in enumerate(dataset.entries):
         cache_row = dataset.rows[row_index]
@@ -108,8 +103,10 @@ def main():
                         "selective_iou": f if used else b, "oracle_iou": max(b, f),
                         "delta_iou": f - b, "harmful_use": bool(used and f < b),
                         "cache_row": cache_row, "target": target})
-    path = Path("results")
-    path.mkdir(exist_ok=True)
+    path = args.output_dir or Path("results")
+    if args.output_dir is None and (args.split != "test" or args.gate_dir):
+        path = path / (Path(args.gate_dir).name if args.gate_dir else "published") / args.split
+    path.mkdir(parents=True, exist_ok=True)
     public = [{k: v for k, v in row.items() if k not in ("cache_row", "target")} for row in records]
     with (path / "per_sample_metrics.csv").open("w", newline="") as stream:
         writer = csv.DictWriter(stream, fieldnames=list(public[0]))
@@ -152,7 +149,7 @@ def main():
             choices.append((name, sorted(candidates, key=lambda row: row["delta_iou"], reverse=reverse)[0]))
     for name, row in choices:
         _montage(row, dataset.manifest[row["image_id"]], config, predictor, qualitative / f"{name}.png")
-    print(json.dumps({"test_images": len({row["image_id"] for row in records}), "pairs": len(records),
+    print(json.dumps({"split": args.split, f"{args.split}_images": len({row["image_id"] for row in records}), "pairs": len(records),
                       "policy": policy, "weighted": weighted, "qualitative": [name for name, _ in choices]}, indent=2))
 
 

@@ -30,6 +30,7 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--config", default="configs/final.yaml")
     parser.add_argument("--gate-config", default="configs/gate_baseline.yaml")
+    parser.add_argument("--gate-dir", help="Directory containing gate weights, config and policy")
     parser.add_argument("--split", choices=("adapter_train", "gate_train", "val", "test"))
     parser.add_argument("--index", type=int, default=0)
     parser.add_argument("--target-index", type=int, default=0)
@@ -38,7 +39,8 @@ def main():
     parser.add_argument("--rgb")
     parser.add_argument("--depth")
     parser.add_argument("--box", nargs=4, type=float)
-    parser.add_argument("--mode", choices=("baseline", "fusion", "selective"), default="selective")
+    parser.add_argument("--mode", choices=("baseline", "fusion", "selective", "selective_zoom"),
+                        default="selective", help="selective_zoom assumes a box enclosing the target")
     parser.add_argument("--output", default="results/single_prediction.png")
     args = parser.parse_args()
     if args.damaged and not args.split:
@@ -60,14 +62,16 @@ def main():
     if args.damaged:
         depth, valid, input_condition = assigned_manifest_damage(depth, valid, row)
     predictor = SelectivePredictorBaseline(
-        config_path=args.config, gate_config_path=args.gate_config)
+        config_path=args.config, gate_config_path=args.gate_config, gate_dir=args.gate_dir)
     result = predictor.predict(rgb, depth, valid, box, args.mode)
     Path(args.output).parent.mkdir(parents=True, exist_ok=True)
     Image.fromarray(result["mask"] * 255).save(args.output)
-    print(json.dumps({"output": args.output, "mode": args.mode,
-                      "input_condition": input_condition,
-                      "adapter_used": result["adapter_used"], "gate_score": result["gate_score"],
-                      "foreground_pixels": int(result["mask"].sum())}))
+    summary = {"output": args.output, "mode": args.mode, "input_condition": input_condition,
+               "adapter_used": result["adapter_used"], "gate_score": result["gate_score"],
+               "foreground_pixels": int(result["mask"].sum())}
+    if args.mode == "selective_zoom":
+        summary["zoom_selected"] = result["zoom_selected"]
+    print(json.dumps(summary))
 
 
 if __name__ == "__main__":

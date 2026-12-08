@@ -25,13 +25,21 @@ def discover(root: Path):
         if not depth.is_file() or not label.is_file():
             raise FileNotFoundError(f"Unpaired RGB: {rgb}; depth={depth}; semantic={label}")
         source[split].append({
-            "id": str(rgb.relative_to(root)), "group": scene_group_from_path(rgb, root),
+            "id": rgb.relative_to(root).as_posix(), "group": scene_group_from_path(rgb, root),
             "condition": weather, "official_split": split,
             "rgb_sha256": hashlib.sha256(rgb.read_bytes()).hexdigest(),
-            "rgb": str(rgb.relative_to(root)), "depth": str(depth.relative_to(root)),
-            "semantic": str(label.relative_to(root)),
+            "rgb": rgb.relative_to(root).as_posix(), "depth": depth.relative_to(root).as_posix(),
+            "semantic": label.relative_to(root).as_posix(),
         })
     return source
+
+
+def depth_variants(config, image_id):
+    return [
+        {"condition": condition, "strength": strength,
+         "seed": corruption_seed(config["seed"], image_id, condition)}
+        for condition, strength in conditions_for_image(config, image_id)
+    ]
 
 
 def materialize_targets(root: Path, rows: list[dict], min_area: int, max_targets: int,
@@ -103,11 +111,7 @@ def main():
                                            config["data"]["small_area_fraction_lt"],
                                            config["data"]["medium_area_fraction_lt"], reuse)
         for row in materialized:
-            row["depth_variants"] = [
-                {"condition": condition, "strength": strength,
-                 "seed": corruption_seed(config["seed"], row["id"], condition)}
-                for condition, strength in conditions_for_image(config, row["id"])
-            ]
+            row["depth_variants"] = depth_variants(config, row["id"])
         with (path / f"{split}.jsonl").open("w") as stream:
             for row in materialized:
                 stream.write(json.dumps(row, sort_keys=True) + "\n")
