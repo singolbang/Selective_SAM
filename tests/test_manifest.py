@@ -1,6 +1,9 @@
 import unittest
+import tempfile
+from pathlib import Path
 
 from selective_sam.data import official_full_records
+from selective_sam.manifest import discover
 
 
 def records(split, groups):
@@ -13,6 +16,17 @@ def records(split, groups):
 
 
 class ManifestTests(unittest.TestCase):
+    def test_discovery_uses_portable_image_id_for_damage_assignment(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            for channel, suffix in (("img", "rgb"), ("depth", "depth"), ("semantic", "semantic")):
+                path = root / channel / "sun" / "val" / "scene" / f"001_{suffix}_front.png"
+                path.parent.mkdir(parents=True)
+                path.touch()
+            row = discover(root)["val"][0]
+            self.assertEqual(row["id"], "img/sun/val/scene/001_rgb_front.png")
+            self.assertEqual(row["id"], row["rgb"])
+
     def test_every_official_train_image_is_reused_for_both_training_stages(self):
         source = {"train": records("train", [f"g{i}" for i in range(8)]),
                   "val": records("val", ["v0", "v1"]),

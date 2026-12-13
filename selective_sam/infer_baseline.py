@@ -13,18 +13,24 @@ from .gate_roi import roi_input
 from .gate_sam import sam_box_feature_tensor
 from .label_generation import load_adapter, sha256, source_sha256
 from .samples import adapter_depth
+from .zoom import box_agreement, place_box_mask, zoom_window
 
 
 class SelectivePredictorBaseline:
     def __init__(self, config_path="configs/final.yaml", gate_config_path="configs/gate_baseline.yaml",
                  adapter_path="checkpoints/adapter_best.pt", gate_path="checkpoints/gate_best.pt",
-                 policy_path="checkpoints/selection_policy.json"):
+                 policy_path="checkpoints/selection_policy.json", gate_dir=None):
         self.config = yaml.safe_load(Path(config_path).read_text())
         self.model = load_adapter(self.config, Path(adapter_path))
         self.gate_config_path = Path(gate_config_path)
         self.adapter_path = Path(adapter_path)
         self.gate_path = Path(gate_path)
         self.policy_path = Path(policy_path)
+        if gate_dir is not None:
+            directory = Path(gate_dir)
+            self.gate_config_path = directory / "gate_config.yaml"
+            self.gate_path = directory / "gate_best.pt"
+            self.policy_path = directory / "selection_policy.json"
         self.gate_config = None
         self.policy = None
         self.gate = None
@@ -41,6 +47,8 @@ class SelectivePredictorBaseline:
         if saved["gate_baseline_source_sha256"] != gate_source_sha:
             raise ValueError("Baseline-hint gate source changed since training")
         policy = json.loads(self.policy_path.read_text())
+        if "gate_sha256" in policy and policy["gate_sha256"] != sha256(self.gate_path):
+            raise ValueError("Gate weights do not match the selection policy")
         adapter_hash = sha256(self.adapter_path)
         if (saved["adapter_sha256"] != adapter_hash or
                 policy["adapter_sha256"] != adapter_hash or
@@ -56,7 +64,32 @@ class SelectivePredictorBaseline:
         gate.eval()
         self.gate_config, self.policy, self.gate = gate_config, policy, gate
 
+    def _select_zoom(self, rgb, depth, valid, box, original, window):
+        x, y, right, bottom = window
+        h, w = rgb.shape[:2]
+        best, origin = original, (0, 0)
+        if window != (0, 0, w, h):
+            score = box_agreement(original["mask"], box)
+            if score < 1:
+                view = np.s_[y:bottom, x:right]
+                local_box = np.asarray(box) - [x, y, x, y]
+                local = self._predict_view(rgb[view], depth[view] if depth is not None else None,
+                                           valid[view] if valid is not None else None, local_box, "selective")
+                if box_agreement(local["mask"], local_box) > score:
+                    best, origin = local, (x, y)
+        return {**best, "mask": place_box_mask(best["mask"], box, (h, w), origin),
+                "mode": "selective_zoom", "zoom_selected": best is not original}
+
     def predict(self, rgb, depth, valid, box, mode="selective"):
+        if mode != "selective_zoom":
+            return self._predict_view(rgb, depth, valid, box, mode)
+        window = zoom_window(box, rgb.shape[:2])
+        original = self._predict_view(rgb, depth, valid, box, "selective")
+        if depth is None or valid is None or not valid.any():
+            depth, valid = None, None
+        return self._select_zoom(rgb, depth, valid, box, original, window)
+
+    def _predict_view(self, rgb, depth, valid, box, mode, features=None):
         if mode not in ("baseline", "fusion", "selective"):
             raise ValueError(mode)
         if rgb.dtype != np.uint8 or rgb.ndim != 3 or rgb.shape[2] != 3:
@@ -71,7 +104,8 @@ class SelectivePredictorBaseline:
         use_adapter = False
         prompt = np.asarray([box], dtype=np.float32)
         with torch.inference_mode():
-            features = self.model.encode_rgb(rgb)
+            if features is None:
+                features = self.model.encode_rgb(rgb)
             forced_on = available and (mode == "fusion" or
                                         (mode == "selective" and self.policy["mode"] == "on"))
             baseline_logits = None
